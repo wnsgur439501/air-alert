@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>교실 공기질 알리미</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0 auto;max-width:640px;padding:12px}
+video{width:100%;background:#000;display:block}
+#wrap{position:relative}
+#box{position:absolute;border:3px solid #fff;outline:2px solid #000;pointer-events:none;display:none}
+button,select,input{font-size:16px;padding:8px;margin:3px 0}
+input[type=number]{width:90px}
+#alert{font-size:20px;font-weight:bold;padding:12px;border:3px solid #888;border-radius:8px;white-space:pre-line}
+#alert.warn{border-color:#d33;background:#fee;color:#900}
+fieldset{margin:10px 0}
+#crop{width:112px;height:112px;border:1px solid #888}
+</style>
+</head>
+<body>
+<h2>교실 공기질 알리미</h2>
+<button id="start">1. 카메라 켜기</button>
+<p>화면에서 청정기 <b>표시등</b>을 눌러 인식 영역을 지정하세요.</p>
+<div id="wrap"><video id="video" playsinline muted></video><div id="box"></div></div>
+<label>영역 크기 <input id="size" type="range" min="5" max="60" value="20"></label><br>
+<canvas id="crop" width="224" height="224"></canvas>
+<div id="now">대기 중</div>
+
+<fieldset><legend>2. 학습 사진 모으기</legend>
+<select id="cls"><option>파랑</option><option>초록</option><option>주황</option><option>빨강</option><option>꺼짐</option></select>
+<button id="collect">100장 촬영 후 ZIP 저장</button> <span id="count"></span>
+</fieldset>
+
+<fieldset><legend>3. 모델 연결</legend>
+<input id="url" placeholder="Teachable Machine 모델 주소" style="width:95%">
+<button id="load">모델 불러오기</button> <span id="modelState">모델 없음</span><br>
+알림 판정 방식 <select id="mode"><option value="color">A. 색 규칙</option><option value="ml">B. 머신러닝</option></select>
+<details><summary>색상(H) 경계값 조정</summary>
+빨강↔주황 <input id="h1" type="number" value="15">
+주황↔초록 <input id="h2" type="number" value="70">
+초록↔파랑 <input id="h3" type="number" value="170">
+</details>
+</fieldset>
+
+<fieldset><legend>4. 표시부 숫자 입력</legend>
+PM2.5 <input id="pm25" type="number" min="0">
+PM10 <input id="pm10" type="number" min="0"><br>
+CO₂(ppm) <input id="co2" type="number" min="0">
+기준 <select id="limit"><option value="1000">1000 (자연환기)</option><option value="1500">1500 (기계환기)</option></select>
+</fieldset>
+
+<div id="alert">알림 대기</div>
+
+<fieldset><legend>5. 정확도 시험·기록</legend>
+실제 색(정답) <select id="truth"><option>파랑</option><option>초록</option><option>주황</option><option>빨강</option><option>꺼짐</option></select>
+조건 <input id="cond" placeholder="예: 어두움">
+<button id="test">시험 1회 기록</button><br>
+<button id="save">CSV 저장</button> <span id="rows">0행</span>
+</fieldset>
+
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), crop = $('crop');
+const ctx = crop.getContext('2d', {willReadFrequently: true});
+let roi = {x: 0.5, y: 0.5}, model = null, streak = {label: '', n: 0};
+let lastAlert = {}, log = [], busy = false, latest = null, collecting = false;
+
+// 카메라
+$('start').onclick = async () => {
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}, audio: false});
+    await video.play();
+    drawBox();
+    if (!window.timer) window.timer = setInterval(tick, 2000);
+  } catch (e) { alert('카메라를 켤 수 없어요(https 주소와 카메라 허용 확인): ' + e.message); }
+};
+video.onclick = e => {
+  const r = video.getBoundingClientRect();
+  roi = {x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height};
+  streak = {label: '', n: 0};
+  drawBox();
+};
+$('size').oninput = drawBox;
+
+function region() {
+  const w = video.videoWidth, h = video.videoHeight;
+  const s = Math.min(w, h) * $('size').value / 100;
+  const x = Math.min(Math.max(roi.x * w - s / 2, 0), w - s);
+  const y = Math.min(Math.max(roi.y * h - s / 2, 0), h - s);
+  return {x, y, s, w, h};
+}
+function drawBox() {
+  if (!video.videoWidth) return;
+  const g = region(), k = video.clientWidth / g.w, b = $('box').style;
+  b.display = 'block';
+  b.left = g.x * k + 'px'; b.top = g.y * k + 'px';
+  b.width = b.height = g.s * k + 'px';
+}
+function grab() {
+  const g = region();
+  ctx.drawImage(video, g.x, g.y, g.s, g.s, 0, 0, 224, 224);
+}
+
+// A. 색 규칙: 밝고 선명한 화소의 평균 색상(H)
+function colorClassify() {
+  const d = ctx.getImageData(0, 0, 224, 224).data;
+  let sx = 0, sy = 0, n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i] / 255, g = d[i+1] / 255, b = d[i+2] / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), c = max - min;
+    if (max < 0.35 || c / (max || 1) < 0.35) continue;
+    let h = max === r ? (g - b) / c : max === g ? (b - r) / c + 2 : (r - g) / c + 4;
+    h = (h * 60 + 360) % 360;
+    sx += Math.cos(h * Math.PI / 180); sy += Math.sin(h * Math.PI / 180); n++;
+  }
+  const ratio = n / (224 * 224);
+  if (ratio < 0.02) return {label: '꺼짐', conf: 1, h: null};
+  const h = (Math.atan2(sy, sx) * 180 / Math.PI + 360) % 360;
+  const [h1, h2, h3] = ['h1', 'h2', 'h3'].map(id => Number($(id).value));
+  let label = '판정 불가';
+  if (h < h1 || h >= 330) label = '빨강';
+  else if (h < h2) label = '주황';
+  else if (h < h3) label = '초록';
+  else if (h < 270) label = '파랑';
+  // 신뢰도: 선택된 화소들의 색이 서로 비슷한 정도
+  return {label, conf: Math.hypot(sx, sy) / n, h: Math.round(h)};
+}
+
+// B. 머신러닝
+async function mlClassify() {
+  if (!model) return null;
+  const p = await model.predict(crop);
+  const best = p.reduce((a, b) => a.probability > b.probability ? a : b);
+  return {label: best.className, conf: best.probability};
+}
+$('load').onclick = async () => {
+  let u = $('url').value.trim();
+  if (!u.endsWith('/')) u += '/';
+  $('modelState').textContent = '불러오는 중';
+  try {
+    model = await tmImage.load(u + 'model.json', u + 'metadata.json');
+    $('modelState').textContent = '연결됨: ' + model.getClassLabels().join(', ');
+  } catch (e) { model = null; $('modelState').textContent = '실패: 주소를 확인하세요'; }
+};
+$('mode').onchange = () => streak = {label: '', n: 0};
+
+async function analyze() {
+  grab();
+  const color = colorClassify();
+  const ml = await mlClassify();
+  return {color, ml};
+}
+
+async function tick() {
+  if (busy || collecting || !video.videoWidth) return;
+  busy = true;
+  try {
+    latest = await analyze();
+    const {color, ml} = latest;
+    $('now').textContent = `색 규칙: ${color.label} (H=${color.h ?? '-'})` +
+      (ml ? ` / ML: ${ml.label} ${(ml.conf * 100).toFixed(0)}%` : '');
+    const use = $('mode').value === 'ml' ? ml : color;
+    if (!use) { $('alert').textContent = '머신러닝 모델을 먼저 불러오세요'; return; }
+    const label = use.conf >= 0.8 ? use.label : '판정 불가';
+    streak = label === streak.label ? {label, n: streak.n + 1} : {label, n: 1};
+    notify(streak.n >= 5 ? label : null);
+    record('자동', '', latest);
+  } finally { busy = false; }
+}
+
+// 알림
+function notify(state) {
+  const msgs = [];
+  const pm25 = Number($('pm25').value), pm10 = Number($('pm10').value), co2 = Number($('co2').value);
+  if (state === '주황' || state === '빨강') msgs.push(['light', `표시등 ${state}: 청정기 풍량과 먼지·냄새 원인을 확인하세요`]);
+  if (pm25 > 35) msgs.push(['pm25', `PM2.5 ${pm25}: 학교 기준(35) 초과`]);
+  if (pm10 > 75) msgs.push(['pm10', `PM10 ${pm10}: 학교 기준(75) 초과`]);
+  if (co2 > Number($('limit').value)) msgs.push(['co2', `CO₂ ${co2}ppm: 창문과 문을 열어 환기하세요`]);
+  const el = $('alert');
+  el.className = msgs.length ? 'warn' : '';
+  el.textContent = msgs.length ? msgs.map(m => m[1]).join('\n')
+    : state ? `현재 상태: ${state}` : '상태 확인 중';
+  // 소리는 같은 알림을 5분 안에 반복하지 않음
+  const due = msgs.filter(m => !lastAlert[m[0]] || Date.now() - lastAlert[m[0]] > 300000);
+  if (due.length) { due.forEach(m => lastAlert[m[0]] = Date.now()); beep(); }
+}
+let audio;
+document.addEventListener('click', () => { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); });
+function beep() {
+  if (!audio) return;
+  const o = audio.createOscillator();
+  o.connect(audio.destination); o.frequency.value = 880;
+  o.start(); o.stop(audio.currentTime + 0.4);
+}
+
+// 학습 사진 수집 (앱이 판정에 쓰는 영역과 똑같이 잘라 저장)
+$('collect').onclick = async () => {
+  if (!video.videoWidth) return alert('카메라를 먼저 켜세요');
+  collecting = true; $('collect').disabled = true;
+  const zip = new JSZip(), name = $('cls').value, stamp = Date.now();
+  for (let i = 1; i <= 100; i++) {
+    grab();
+    zip.file(`${name}_${stamp}_${i}.jpg`, crop.toDataURL('image/jpeg', 0.9).split(',')[1], {base64: true});
+    $('count').textContent = i + '/100';
+    await new Promise(r => setTimeout(r, 200));
+  }
+  download(await zip.generateAsync({type: 'blob'}), `${name}_${stamp}.zip`);
+  collecting = false; $('collect').disabled = false;
+};
+
+// 기록
+function record(kind, truth, res) {
+  log.push([new Date().toLocaleString('sv-SE'), kind, truth, $('cond').value.replace(/,/g, ' '),
+    res.color.label, res.color.h ?? '', res.ml ? res.ml.label : '', res.ml ? res.ml.conf.toFixed(3) : '',
+    $('pm25').value, $('pm10').value, $('co2').value]);
+  $('rows').textContent = log.length + '행';
+}
+$('test').onclick = async () => {
+  if (!video.videoWidth) return alert('카메라를 먼저 켜세요');
+  record('시험', $('truth').value, await analyze());
+};
+$('save').onclick = () => {
+  const head = '시각,구분,정답,조건,색규칙,H,ML,ML신뢰도,PM2.5,PM10,CO2';
+  const text = '\ufeff' + [head, ...log.map(r => r.join(','))].join('\n');
+  download(new Blob([text], {type: 'text/csv'}), 'airlog.csv');
+};
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+</script>
+</body>
+</html>
